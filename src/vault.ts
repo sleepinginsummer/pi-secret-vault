@@ -73,6 +73,8 @@ export class Vault {
   // runtime, so util.inspect(v, {customInspect:false}) and structuredClone(v) both
   // reach the values. A real private field is unreachable by either.
   #map = new Map<string, VaultEntry>();
+  // 仅值、名字或顺序变化时替换；标识本身不包含任何凭据。
+  #scrubCacheKey: object = {};
   #toVar: (n: string) => string;
 
   // `toVar` is injectable so the collision guard's throw is testable: a genuine
@@ -108,6 +110,7 @@ export class Vault {
       ...(nextRemark ? { remark: nextRemark } : {}),
     };
     this.#map.set(name, entry);
+    this.#scrubCacheKey = {};
     // Projection, never the value-bearing entry: a failing toMatchObject on the
     // return would print the secret to CI.
     return toPublic(entry);
@@ -139,7 +142,9 @@ export class Vault {
     return this.#map.get(name)?.origins?.includes(path) ?? false;
   }
   remove(name: string): boolean {
-    return this.#map.delete(name);
+    const removed = this.#map.delete(name);
+    if (removed) this.#scrubCacheKey = {};
+    return removed;
   }
   setRemark(name: string, remark: string | undefined): boolean {
     const entry = this.#map.get(name);
@@ -156,6 +161,7 @@ export class Vault {
     this.#assertNoCollision(newName, oldName);
     this.#map.delete(oldName);
     this.#map.set(newName, { ...entry, name: newName });
+    this.#scrubCacheKey = {};
     return true;
   }
   #assertNoCollision(name: string, ignore?: string): void {
@@ -170,6 +176,10 @@ export class Vault {
   }
   names(): string[] {
     return [...this.#map.keys()];
+  }
+  /** 同一版保管库跨字段、跨请求复用匹配规则；备注和来源路径不影响脱敏。 */
+  scrubCacheKey(): object {
+    return this.#scrubCacheKey;
   }
   values(): string[] {
     return [...this.#map.values()].map((e) => e.value);
@@ -186,6 +196,7 @@ export class Vault {
   clear(): number {
     const n = this.#map.size;
     this.#map.clear();
+    this.#scrubCacheKey = {};
     return n;
   }
   scope(): string {

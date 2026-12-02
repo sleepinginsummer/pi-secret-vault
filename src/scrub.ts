@@ -24,6 +24,8 @@ import {
 export interface SecretProvider {
   values(): string[];
   findByValue(value: string): { name: string } | undefined;
+  /** 返回当前值和名字集合独有的缓存标识；任一变化都必须换新对象。 */
+  scrubCacheKey?(): object;
 }
 
 export interface ScrubOptions {
@@ -320,6 +322,8 @@ function maskForms(text: string, forms: Form[]): ScrubResult {
     }
   }
 
+  // 普通文本通常没有命中，避免为每个字段分配与文本等长的覆盖缓冲区。
+  if (spans.length === 0) return { text, hits: 0 };
   // Fast path, and it is the whole fix: the previous version scanned the accepted
   // list per candidate, which is O(hits²). Measured 2026-10-10: 623ms at 8000 hits and
   // 32.6 SECONDS at 60000 — a 4MB log repeating a vaulted value froze the turn, in
@@ -419,6 +423,19 @@ function collectForms(secrets: readonly string[], tokenFor: (value: string) => s
     }
   }
   forms.sort((a, b) => byLengthDesc(a.form, b.form));
+  return forms;
+}
+
+// 以保管库的版本对象为弱键；修改或清空后，旧规则可随旧标识一起被回收。
+const formCache = new WeakMap<object, Form[]>();
+
+function vaultForms(vault: SecretProvider, tokenFor: (value: string) => string): Form[] {
+  const key = vault.scrubCacheKey?.();
+  const cached = key && formCache.get(key);
+  if (cached) return cached;
+  const forms = collectForms(vault.values(), tokenFor);
+  // 没有提供变更标识的调用方仍逐次读取，不能猜测它的值或名字是否改变。
+  if (key) formCache.set(key, forms);
   return forms;
 }
 
@@ -588,7 +605,7 @@ export function scrubText(text: string, vault: SecretProvider, opts: ScrubOption
     const name = vault.findByValue(value)?.name;
     return name ? `{{sec:${name}}}` : GENERIC;
   };
-  const r = maskForms(out, collectForms(vault.values(), tokenFor));
+  const r = maskForms(out, vaultForms(vault, tokenFor));
   if (r.hits) {
     out = r.text;
     hits += r.hits;
