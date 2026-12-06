@@ -346,7 +346,9 @@ export default function piSecret(pi: ExtensionAPI): void {
     const out = injectToolCall(event.toolName, event.input as Record<string, unknown>, vault(ctx), { cwd: ctx.cwd });
     // §12h: deliberate allows on doc/test targets tell the USER (names only, no
     // values) — same channel and same rule as the redirect warning above.
-    if (out.notify && ctx.hasUI) ctx.ui.notify(out.notify, "info");
+    // 提示级别由 injectToolCall 决定：文档/测试目标允许写引用是 info，参数里出现已存
+    // 凭据的字面值是 warning（调用照常执行）。
+    if (out.notify && ctx.hasUI) ctx.ui.notify(out.notify, out.notifyLevel ?? "info");
     if (out.blocked) return { block: true, reason: out.blocked.reason };
     return undefined;
   });

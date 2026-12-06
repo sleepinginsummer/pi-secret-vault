@@ -19,8 +19,10 @@ export interface ToolCallLike {
 
 export interface InjectOutcome {
   blocked?: { reason: string };
-  /** §12h: user-only notice for deliberate allows (doc/test targets). Never model-facing. */
+  /** 只给用户看的提示（文档/测试目标的允许、参数里出现已存凭据的字面值），绝不进模型上下文。 */
   notify?: string;
+  /** 提示级别：允许项是 info，字面值警告是 warning。 */
+  notifyLevel?: "info" | "warning";
   expanded: string[];
   env: Record<string, string>;
 }
@@ -163,22 +165,73 @@ export function injectBashCommand(
 }
 
 /**
+ * 命中要落在「独立的」位置上，而不是一段更长的同类数据里。
+ *
+ * 2026-12-06 06:27 与 06:51 两次 `bash` 整条被拒就是这里：密码是 6 位纯数字，而那两条命令里的
+ * 白名单正则把 ASCII 字符逐一枚举（`...XYZ0…9_]`），枚举出来的数字串本身成了它的宿主。纯
+ * `includes` 分不清「模型写出了值」和「值的字符恰好排在一起」。
+ *
+ * 判定按值自己的字符类：值全是数字就只看数字邻居，全是字母就只看字母邻居，混合值看字母数字。
+ * 邻居同类 = 这次命中只是更长串中的一段，不算。真正的写入（`--password=值`、`user:值@host`、
+ * 引号包裹、下划线拼接）邻接的都是分隔符，照旧命中。
+ *
+ * 已知取舍：`abc值def` 这种塞进更长字母数字串的写法不再触发。值写进参数时通常有分隔符包着，
+ * 而这条检查本来就是纠错用的绊线（真正的防线是脱敏），不是边界。
+ */
+type LiteralNeighbourKind = "digit" | "letter" | "alnum";
+
+const DECIMAL_DIGIT_RE = /^\p{Nd}$/u;
+const LETTER_RE = /^\p{L}$/u;
+
+function neighbourKind(value: string): LiteralNeighbourKind {
+  if (/^\p{Nd}+$/u.test(value)) return "digit";
+  if (/^\p{L}+$/u.test(value)) return "letter";
+  return "alnum";
+}
+
+function isSameKind(ch: string, kind: LiteralNeighbourKind): boolean {
+  const digit = DECIMAL_DIGIT_RE.test(ch);
+  const letter = LETTER_RE.test(ch);
+  if (kind === "digit") return digit;
+  if (kind === "letter") return letter;
+  return digit || letter;
+}
+
+function containsStandaloneLiteral(serialized: string, value: string): boolean {
+  const kind = neighbourKind(value);
+  for (let at = serialized.indexOf(value); at >= 0; at = serialized.indexOf(value, at + 1)) {
+    const before = serialized[at - 1];
+    const after = serialized[at + value.length];
+    if (before !== undefined && isSameKind(before, kind)) continue;
+    if (after !== undefined && isSameKind(after, kind)) continue;
+    return true;
+  }
+  return false;
+}
+
+/**
  * Vaulted VALUES (not refs) appearing literally in a tool's arguments.
  *
  * The model is not supposed to ever hold a value — that is the entire contract —
  * so a literal here means something already leaked upstream (most likely a
- * `read` of a credential file with shape masking off, spec §12.13). When that
- * happens the honest response is to refuse rather than to help: a value the model
- * can see is a value it can write to disk, paste into a URL, or echo into a
- * transcript. Returning the ref form keeps the command usable while putting the
- * value back where it belongs — the child environment.
+ * `read` of a credential file with shape masking off, spec §12.13), or that the
+ * characters merely coincided.
+ *
+ * It is reported to the USER as a warning and the call still runs. Refusing was the
+ * original answer ("a value the model can see is a value it can write to disk"), but
+ * on 2026-12-06 that refusal became a work blocker: a 6-digit password matched a
+ * charset enumeration inside two `bash` commands and both were rejected for nothing.
+ * The notice names the credential so the user can ask for the ref form; it must never
+ * reach the model, which would only rewrite the command and retry. Blocking could not
+ * contain the leak anyway — the value is already in the transcript, and a model that
+ * wants to use one can assemble it from pieces.
  */
 function literalSecretNames(vault: Vault, input: Record<string, unknown>): string[] {
   const serialized = JSON.stringify(input) ?? "";
   const names: string[] = [];
   for (const value of vault.values()) {
     if (value.length < MIN_SCRUBABLE_LENGTH) continue;
-    if (!serialized.includes(value)) continue;
+    if (!containsStandaloneLiteral(serialized, value)) continue;
     const entry = vault.findByValue(value);
     // An adopted value was only ever shown to the model as a ref. If the model types it
     // anyway, it knew it already (AWS's documented `AKIAIOSFODNN7EXAMPLE` is the usual
@@ -200,14 +253,15 @@ export function injectToolCall(
 ): InjectOutcome {
   const literals = literalSecretNames(vault, input);
   if (literals.length) {
+    // 只提示，不拦：命令照跑。提示只走用户界面，绝不进模型上下文 —— 模型收到这句只会
+    // 把命令改写一遍再试，等于多一轮往返。
     return {
-      blocked: {
-        reason: BLOCKED_IN_CONTENT.has(toolName)
-          ? `${FILE_WRITE_REASON} A vaulted value (sec:${literals.join(", ")}) was also passed literally.`
-          : `sec:${literals.join(", ")} was passed as a literal value. Reference it as {{sec:${literals[0]}}} instead — pi-secret substitutes it at execution time, so the value never enters the command, the transcript, or the session file.`,
-      },
       expanded: [],
       env: {},
+      notify:
+        `pi-secret: ${toolName} carries the literal value of sec:${literals.join(", ")} — the call went through. ` +
+        `Reference it as {{sec:${literals[0]}}} to deliver the value through the environment instead.`,
+      notifyLevel: "warning",
     };
   }
   // Every other tool gets refs expanded in its arguments below. Here that would store the real
