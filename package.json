@@ -1,6 +1,6 @@
 {
   "name": "pi-secret-vault",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Keep credentials out of the prompt: encrypted vault, value-based masking, and only high-precision shape rules",
   "type": "module",
   "license": "MIT",

@@ -137,7 +137,9 @@ export function bashIsOwnedByPiSecret(pi: ExtensionAPI): boolean {
 }
 
 export function registerSecureBash(pi: ExtensionAPI, cwd: string, options: SecureBashOptions): void {
-  // createBashToolDefinition already carries promptSnippet, promptGuidelines,
-  // renderCall and renderResult, so registering it preserves built-in presentation.
-  pi.registerTool(createSecureBashToolDefinition(cwd, options) as unknown as ToolDefinition);
+  // 保留内置 bash 的展示，但不因替换工具就启用它；只读预设或用户关闭的 bash 必须保持关闭。
+  pi.registerTool({
+    ...createSecureBashToolDefinition(cwd, options),
+    defaultActive: false,
+  } as unknown as ToolDefinition);
 }
