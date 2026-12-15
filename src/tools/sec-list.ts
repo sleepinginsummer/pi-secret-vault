@@ -1,4 +1,4 @@
-import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { MAX_REMARK_CHARS, normalizeRemark, REMARK_GUIDE } from "../remark.ts";
 import type { Vault } from "../vault.ts";
@@ -19,7 +19,7 @@ import type { Vault } from "../vault.ts";
  * are properties of the entry, not slices of its value; a remark is free text, which is why
  * every write goes through validateRemark and this output still passes the tool_result scrub.
  */
-export function createSecListTool(getVault: () => Vault): ToolDefinition {
+export function createSecListTool(getVault: (ctx?: ExtensionContext) => Vault): ToolDefinition {
   return {
     name: "sec_list",
     label: "sec_list",
@@ -36,8 +36,8 @@ export function createSecListTool(getVault: () => Vault): ToolDefinition {
       "To edit a file that holds credentials, open it with the read tool (not cat in bash) and keep its refs as read; they go back into that file as the real values. Refs written to any other file are refused. A refusal's reason names the fix.",
     ],
     parameters: Type.Object({}),
-    async execute() {
-      const entries = getVault().entries();
+    async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
+      const entries = getVault(ctx).entries();
       if (!entries.length) {
         return {
           content: [

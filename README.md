@@ -28,6 +28,24 @@
 > `npm run bench:scrub` 使用 64 个合成凭据和 300 条普通消息，对比匹配规则处理的耗时，不读取本机凭据或会话。
 > 该基准关闭格式识别以单独衡量值匹配开销；首轮预热后，输出后六轮的中位数。
 > 下文是上游说明；其中“只保留在当前会话”和“粘贴时猜测”的描述以上面为准。
+>
+> - **大输出快照**：超过 256 KiB 且运行在支持内置 TypeScript 的本地 Node（不在 `node_modules` 下）时，
+>   `tool_result` 快照由 `node:worker_threads` 子线程读取、脱敏并原地改写；它只收到当前会话的
+>   `名/值/source` 快照，在独立 Vault 中运行 `scrubText`/`vaultAdopter`，主线程只按原名称安全合入
+>   新采用的凭据。主线程与 worker 用 `lstat` 文件身份（dev/ino/size/mtime/ctime）验证同一路径，
+>   失败时只在身份匹配时删除文件，并同步清掉 `fullOutputPath` 与 `full_output_path`。小文件、没有路径、
+>   旧 Node 或无原生 TS 解析能力的发布包 `node_modules` 保留原同步路径；原生 TS 可用时 worker 初始化
+>   错误也只会失败关闭，不会回退主线程重算。
+
+> **多会话与消费方（本 fork）：**
+>
+> - 同一工作目录复用扩展工厂时，开关、拒绝记忆、告警、活动 vault 与未保存的临时值按会话文件
+>   （无文件时按 session id）隔离；缺少会话身份会明确报错，不会回退到共享作用域。`/sec off`
+>   只清当前会话；同一文件重新打开按新会话重置，SDK `/reload` 保留该会话状态。
+> - review 脱敏与后台命令的引用展开使用各自会话的 vault，输出/错误/唤醒文本经失败关闭脱敏。
+>   旧宿主若没有 `pi.events` 背景能力协议，含 `{{sec:…}}` 的 `bash_background` 会被明确阻止，
+>   不会执行字面模板；review 也拿不到脱敏闭包，调用方应按失败关闭处理。前台 bash、工具参数、
+>   文件写回以及 Hashline/Codemode 的引用规则不变。
 
 **Give the agent your API keys without ever showing it your API keys.**
 

@@ -2,14 +2,13 @@ import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-c
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename } from "node:path";
-import { activeVault, dropActiveVault, type Vault } from "./vault.ts";
+import { dropSessionVault, sessionScope, vaultForSession, type Vault } from "./vault.ts";
 import { isValidName } from "./refs.ts";
 import { promptMaskedSecret } from "./masked-input.ts";
 import { applyRemark, forgetStored, renameStored, saveSecret, syncVault } from "./persist.ts";
-import { setEnabled } from "./state.ts";
+import { isEnabled, setEnabled } from "./state.ts";
 import { secretLabel } from "./preview.ts";
 import { canShowMenu, entryRows, secretRows, selectList, statusLine } from "./menu.ts";
-import { isEnabled } from "./state.ts";
 import type { PublicEntry } from "./vault.ts";
 import { chooseName, inspectPath, parseDotenv, resolvePathInput } from "./env-file.ts";
 import { chooseAssignments, pickFile, type ChoiceRow } from "./file-import.ts";
@@ -44,7 +43,7 @@ export function registerCommands(pi: ExtensionAPI): void {
       return items.length ? items : null;
     },
     handler: async (args, ctx) => {
-      const v = activeVault();
+      const v = vaultForSession(sessionScope(ctx));
       syncVault(v);
       await runSecCommand((args ?? "").trim(), v, ctx);
       if (ctx.hasUI) ctx.ui.setStatus("pi-secret", `sec: ${v.size()} active`);
@@ -86,7 +85,7 @@ export async function runSecCommand(
         await runSecMenu(ctx, vault);
         return;
       }
-      const off = !isEnabled();
+      const off = !isEnabled(vault.scope());
       const header = off
         ? "pi-secret is OFF for this session — refs do not expand and no values are stored."
         : `pi-secret is ON — ${vault.size()} secret(s) this session.`;
@@ -215,13 +214,13 @@ export async function runSecCommand(
       // Ask BEFORE anything changes: a declined answer must leave the extension enabled with
       // its values intact, which is only possible if the prompt comes first.
       if (!(await confirmClearAll(ctx, vault))) return;
-      setEnabled(false);
+      setEnabled(false, vault.scope());
       // The values go too. Leaving them in memory would mean "off" stopped handing out
       // new capabilities while every existing ref stayed spendable, which is not what
       // someone who just typed `/sec off` is asking for. Output scrubbing deliberately
       // stays ON: masking is a filter, not a capability — extra masking can only cost the
       // model context it was going to lose anyway, while un-masking would leak.
-      dropActiveVault();
+      dropSessionVault(vault.scope());
       ctx.ui.notify(
         "pi-secret disabled — refs will not expand, and values were cleared from memory; the encrypted vault is kept. " +
           "Add them again with /sec add if you need them back.",
@@ -230,7 +229,7 @@ export async function runSecCommand(
       return;
 
     case "on":
-      setEnabled(true);
+      setEnabled(true, vault.scope());
       ctx.ui.notify("pi-secret enabled", "info");
       return;
 
@@ -263,9 +262,9 @@ export async function runSecMenu(ctx: ExtensionCommandContext, vault: Vault): Pr
     const choice = await selectList(
       ctx,
       "pi-secret",
-      secretRows(vault.entries(), { enabled: isEnabled() }),
+      secretRows(vault.entries(), { enabled: isEnabled(vault.scope()) }),
       { a: { kind: "add" }, f: { kind: "add-file" }, t: { kind: "toggle" } },
-      statusLine(isEnabled(), vault.size()),
+      statusLine(isEnabled(vault.scope()), vault.size()),
     );
     if (!choice) return;
     if (choice.kind === "add") {
@@ -277,15 +276,15 @@ export async function runSecMenu(ctx: ExtensionCommandContext, vault: Vault): Pr
       continue;
     }
     if (choice.kind === "toggle") {
-      if (isEnabled()) {
+      if (isEnabled(vault.scope())) {
         // Same guard as the verb form: this shortcut clears the session's values, so it asks
         // the same question. Declining changes nothing.
         if (!(await confirmClearAll(ctx, vault))) continue;
-        setEnabled(false);
-        dropActiveVault();
+        setEnabled(false, vault.scope());
+        dropSessionVault(vault.scope());
         ctx.ui.notify("pi-secret disabled and this session's values were cleared", "warning");
       } else {
-        setEnabled(true);
+        setEnabled(true, vault.scope());
         // Re-enabling never restores values: /sec off cleared them, and silently bringing
         // secrets back would make the switch meaningless.
         ctx.ui.notify("pi-secret enabled — add secrets again with /sec", "info");
@@ -500,10 +499,10 @@ async function addViaMenu(ctx: ExtensionCommandContext, vault: Vault): Promise<v
     // Storing a secret while injection is off produces one that cannot be used, and the user
     // would only find out at the point of use. Say so at the point of storage instead.
     ctx.ui.notify(
-      isEnabled()
+      isEnabled(vault.scope())
         ? `added sec:${entry.name} · ${labelOf(entry)} · len ${entry.length} · ${saved.note}`
         : `stored sec:${entry.name} · ${labelOf(entry)} · but pi-secret is OFF, so {{sec:${entry.name}}} will NOT expand until you turn it on`,
-      isEnabled() ? "info" : "warning",
+      isEnabled(vault.scope()) ? "info" : "warning",
     );
   } catch (error) {
     ctx.ui.notify(`not stored: ${error instanceof Error ? error.message : String(error)}`, "error");

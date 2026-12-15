@@ -1,3 +1,4 @@
+import { createHmac, randomBytes } from "node:crypto";
 import { MIN_SCRUBABLE_LENGTH, derivedForms, RESERVED_NAME } from "./refs.ts";
 import {
   PROVIDER_PREFIXES,
@@ -172,7 +173,7 @@ const URL_PASSWORD_RE = /\b[a-z][a-z0-9+.-]*:\/\/([^\s/:@"'<>]+):([^\s/@"'<>]+)@
  * `KEY=value`, `export KEY=value`, `"key": "value",` — optionally behind a grep `path:12:` prefix
  * and a line marker: `12:`, or `enzda│` / `  3:│ enzda│` from pi-hashline-edit-pro's read and grep.
  */
-const ENV_LINE_RE = /^((?:[^\s:]+:\d+[:-])?[ \t]*(?:\d+(?: │ |[:-]│ ))?(?:(?:\d+[:|\t]|[A-Za-z0-9#:]{1,16}[│┃|])[ \t]*)?)((?:export\s+)?["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*[=:][ \t]*["']?)([^\s"'#,]+)(["']?,?[ \t]*)$/gm;
+const ENV_LINE_RE = /^((?:[^\s:]+:\d+[:-])?[ \t]*(?:\d+(?: │ |[:-]│ ))?(?:[+\-]?(?:\d+[:|\t]|[A-Za-z0-9#:]{1,16}[│┃|])[ \t]*)?)((?:export\s+)?["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*[=:][ \t]*["']?)([^\s"'#,]+)(["']?,?[ \t]*)$/gm;
 
 /**
  * Single source of truth for the whitespace set (Req 17). `stripWhitespace` and
@@ -286,36 +287,48 @@ function maskForms(text: string, forms: Form[]): ScrubResult {
     let idx = search.indexOf(form);
     if (idx === -1) continue;
     if (kind === "encoding" && !noWhitespace && origPos === null) origPos = buildOrigPos(text);
+    const extensibleWindow = Boolean(window && alphabet && kind === "encoding");
+    let lastExtendedRight = -1;
+    let lastExtendedContiguous = false;
     for (;;) {
-      // A window match proves the encoding is present but cut. Mask the whole
-      // visible run rather than the window alone, so any cut point is covered:
-      // extend outward over the encoding's own alphabet. Operating on `search`
-      // (the whitespace-stripped buffer for encodings) is what makes this
-      // whitespace-tolerant, which matters because tools wrap and truncate.
-      let s = idx;
-      let e = idx + form.length;
-      if (window && alphabet && kind === "encoding") {
-        // Extend over the encoding's own alphabet, but NEVER across whitespace.
-        // The stripped buffer makes whitespace invisible, so two characters can be
-        // adjacent here and far apart in the original; consult the original offsets
-        // and stop at a gap. Without this, `<encoding> and then some prose` masks the
-        // prose as well, because "and" is entirely base64-alphabet. Over-masking is
-        // the worse failure: it makes ordinary output unreadable, and unreadable
-        // output is how users start pasting tokens by hand (plan's stop rule).
-        const contiguous = (k: number): boolean => noWhitespace || origPos![k] === origPos![k - 1]! + 1;
-        while (e < search.length && alphabet.test(search[e]!) && contiguous(e)) e++;
-        while (s > 0 && alphabet.test(search[s - 1]!) && contiguous(s)) s--;
-      }
-      if (kind === "raw" || noWhitespace) {
-        // A short value is matched as a whole token: `abc123` must not eat `xabc1234`.
-        const shortRaw = kind === "raw" && form.length < SHORT_VALUE_LENGTH;
-        const glued = shortRaw && (/[A-Za-z0-9_]/.test(search[s - 1] ?? "") || /[A-Za-z0-9_]/.test(search[e] ?? ""));
-        // contiguous: stripped===text so stripped-index == text-index
-        if (!glued) spans.push({ start: s, end: e, token });
-      } else {
-        const start = origPos![s]!;
-        const end = (origPos![e - 1] ?? start) + 1;
-        spans.push({ start, end, token });
+      // 同一连续段内已被上次 window 扩展覆盖的命中复用完全相同的 (s, e)，
+      // 跳过重复向两端扫描；跨空白时原文本不连续，不跳过以免丢失独立 span。
+      const coveredWindow =
+        extensibleWindow && idx + form.length <= lastExtendedRight && lastExtendedContiguous;
+      if (!coveredWindow) {
+        // A window match proves the encoding is present but cut. Mask the whole
+        // visible run rather than the window alone, so any cut point is covered:
+        // extend outward over the encoding's own alphabet. Operating on `search`
+        // (the whitespace-stripped buffer for encodings) is what makes this
+        // whitespace-tolerant, which matters because tools wrap and truncate.
+        let s = idx;
+        let e = idx + form.length;
+        if (extensibleWindow) {
+          // Extend over the encoding's own alphabet, but NEVER across whitespace.
+          // The stripped buffer makes whitespace invisible, so two characters can be
+          // adjacent here and far apart in the original; consult the original offsets
+          // and stop at a gap. Without this, `<encoding> and then some prose` masks the
+          // prose as well, because "and" is entirely base64-alphabet. Over-masking is
+          // the worse failure: it makes ordinary output unreadable, and unreadable
+          // output is how users start pasting tokens by hand (plan's stop rule).
+          const contiguous = (k: number): boolean => noWhitespace || origPos![k] === origPos![k - 1]! + 1;
+          while (e < search.length && alphabet!.test(search[e]!) && contiguous(e)) e++;
+          while (s > 0 && alphabet!.test(search[s - 1]!) && contiguous(s)) s--;
+          lastExtendedRight = e;
+          lastExtendedContiguous =
+            noWhitespace || (origPos![e - 1]! - origPos![s]!) === e - 1 - s;
+        }
+        if (kind === "raw" || noWhitespace) {
+          // A short value is matched as a whole token: `abc123` must not eat `xabc1234`.
+          const shortRaw = kind === "raw" && form.length < SHORT_VALUE_LENGTH;
+          const glued = shortRaw && (/[A-Za-z0-9_]/.test(search[s - 1] ?? "") || /[A-Za-z0-9_]/.test(search[e] ?? ""));
+          // contiguous: stripped===text so stripped-index == text-index
+          if (!glued) spans.push({ start: s, end: e, token });
+        } else {
+          const start = origPos![s]!;
+          const end = (origPos![e - 1] ?? start) + 1;
+          spans.push({ start, end, token });
+        }
       }
       idx = search.indexOf(form, idx + form.length);
       if (idx === -1) break;
@@ -439,6 +452,32 @@ function vaultForms(vault: SecretProvider, tokenFor: (value: string) => string):
   return forms;
 }
 
+// 无命中文本以内容指纹做干净结果缓存，避免长上下文每轮重复扫描同一批字符串：
+// 1. 版本隔离：桶挂在 vault.scrubCacheKey() 的版本对象上，值/名字/清空变化都会换新标识，
+//    旧桶随旧标识被回收，绝不会把旧版本的"干净"结论带到新版本。
+// 2. 有限容量：每个版本桶最多 CLEAN_CACHE_LIMIT 条，超出按插入顺序淘汰最早条目。
+// 3. 不持有凭据：键是带每进程随机密钥的 HMAC 摘要，缓存不保存原文、脱敏输出或凭据明文。
+// 4. 不跳过最终检查：只有完整跑完 value/shape/env 各趟且 hits === 0 的结果才写入，
+//    有命中的文本不缓存；任何版本或选项变化都会得到不同的桶/键并重新检查。
+// 5. 不信任可变对象：缓存按字符串内容摘要索引，不按对象身份缓存；对象被改写后字符串
+//    内容变化，摘要随之变化，下一次遍历仍会重新检查。
+const CLEAN_CACHE_LIMIT = 2048;
+const CLEAN_CACHE_MIN_LENGTH = 16;
+const CLEAN_CACHE_MAC_KEY = randomBytes(32);
+const cleanCache = new WeakMap<object, Map<string, true>>();
+
+function cleanCacheDigest(text: string, opts: ScrubOptions): string {
+  const h = createHmac("sha256", CLEAN_CACHE_MAC_KEY);
+  h.update(`${opts.shapes === false ? 0 : 1}:${opts.strict ? 1 : 0}:${opts.envLines ?? ""}`);
+  h.update("\0");
+  h.update(String(text.length));
+  h.update("\0");
+  // utf16le 按 JS 代码单元原样编码，保留孤立代理字符；utf8 会把它们改写成 U+FFFD，
+  // 让不同字符串得到同一摘要而误用干净缓存。
+  h.update(text, "utf16le");
+  return h.digest("base64url");
+}
+
 export function maskValues(text: string, secrets: readonly string[]): ScrubResult {
   return maskForms(text, collectForms(secrets, () => GENERIC));
 }
@@ -471,6 +510,17 @@ function existingRefSpans(text: string): Array<[number, number]> {
   return spans;
 }
 
+/** 单调区间游标：按递增偏移查询，只前进不回退；每个 pass 各自新建，状态不共享。 */
+function createRefSpanCursor(text: string): (start: number, end: number) => boolean {
+  const spans = existingRefSpans(text);
+  let i = 0;
+  return (start, end) => {
+    while (i < spans.length && spans[i]![1] <= start) i++;
+    const span = spans[i];
+    return span !== undefined && span[0] < end;
+  };
+}
+
 const PROVIDER_ANCHORED = PROVIDER_PREFIXES.map((p) => ({ re: new RegExp(`^(?:${p.source})$`), hint: p.hint }));
 const KV_KEY_RE = /([A-Za-z0-9_\-]+)["']?\s*[=:]\s*["']?$/;
 
@@ -491,6 +541,7 @@ export function maskShapes(
   opts: { strict?: boolean } = {},
 ): ScrubResult & { adopted: string[] } {
   const adopted: string[] = [];
+  const adoptedSet = new Set<string>();
   let hits = 0;
   /** Replace `target` inside `match` with a ref, adopting it when an adopter is present. */
   const mask = (match: string, target: string, hit: ShapeHit): string => {
@@ -500,7 +551,10 @@ export function maskShapes(
       const name = adopt(hit);
       if (name !== undefined) {
         token = `{{sec:${name}}}`;
-        if (!adopted.includes(target)) adopted.push(target);
+        if (!adoptedSet.has(target)) {
+          adoptedSet.add(target);
+          adopted.push(target);
+        }
       }
     }
     const at = match.lastIndexOf(target);
@@ -508,11 +562,11 @@ export function maskShapes(
   };
   /** One pass. Spans are recomputed because the previous pass changed the text. */
   const pass = (input: string, re: RegExp, on: (match: string, groups: Array<string | undefined>) => string): string => {
-    const refSpans = existingRefSpans(input);
+    const overlapsRef = createRefSpanCursor(input);
     return input.replace(re, (match: string, ...rest: unknown[]) => {
       const offsetAt = rest.findIndex((r) => typeof r === "number");
       const offset = rest[offsetAt] as number;
-      if (refSpans.some(([s, e]) => offset < e && offset + match.length > s)) return match;
+      if (overlapsRef(offset, offset + match.length)) return match;
       return on(match, rest.slice(0, offsetAt) as Array<string | undefined>);
     });
   };
@@ -538,13 +592,41 @@ export function maskShapes(
   return { text: out, hits, adopted };
 }
 
-/** The file a grouped grep result (`=== path ===` sections) attributes this offset to. */
-function sectionFileAt(text: string, offset: number): string | undefined {
-  const at = text.lastIndexOf("\n=== ", offset);
-  const start = at >= 0 ? at + 1 : text.startsWith("=== ") ? 0 : -1;
-  if (start < 0 || start >= offset) return undefined;
+type EnvLineLevel = "whole" | "config";
+
+function envLineLevel(mode: EnvLineMode, file: string | undefined): EnvLineLevel | undefined {
+  if (mode === "whole" || (file && isSensitiveFilePath(file))) return "whole";
+  if (mode === "config" || (file && isConfigFilePath(file))) return "config";
+  return undefined;
+}
+
+/** 线性去掉 `=== path ===` 头尾的 `===` 与空白，避免尾部正则在大段空白上回溯。 */
+function sectionHeaderText(text: string, start: number): string {
   const end = text.indexOf("\n", start);
-  return text.slice(start + 4, end < 0 ? undefined : end).replace(/\s*===\s*$/, "").trim();
+  const raw = text.slice(start + 4, end < 0 ? undefined : end);
+  let header = raw.trimEnd();
+  if (header.endsWith("===")) header = header.slice(0, -3).trimEnd();
+  return header.trim();
+}
+
+/**
+ * `=== path ===` 分段扫描器：随行偏移单调前进，缓存下一分段位置与当前段分类，
+ * 不在每行重新检索余下文本；调用方每行按递增偏移查询。
+ */
+function createEnvSectionScanner(text: string, mode: EnvLineMode): (offset: number) => EnvLineLevel | undefined {
+  const fallbackLevel = envLineLevel(mode, undefined);
+  const levelFor = (start: number): EnvLineLevel | undefined => envLineLevel(mode, sectionHeaderText(text, start));
+  let currentStart = text.startsWith("=== ") ? 0 : -1;
+  let currentLevel = currentStart === 0 ? levelFor(0) : fallbackLevel;
+  let nextHeader = text.indexOf("\n=== ");
+  return (offset: number): EnvLineLevel | undefined => {
+    while (nextHeader !== -1 && nextHeader <= offset) {
+      currentStart = nextHeader + 1;
+      currentLevel = levelFor(currentStart);
+      nextHeader = text.indexOf("\n=== ", nextHeader + 1);
+    }
+    return currentStart >= 0 && currentStart < offset ? currentLevel : fallbackLevel;
+  };
 }
 
 /**
@@ -558,22 +640,38 @@ export function maskEnvLines(
   adopt?: ShapeAdopter,
 ): ScrubResult & { adopted: string[] } {
   const adopted: string[] = [];
+  const adoptedSet = new Set<string>();
   let hits = 0;
-  const refSpans = existingRefSpans(text);
+  const overlapsRef = createRefSpanCursor(text);
+  // 大段无文件头的输出只在首次需要分段时建扫描器并逐段前进。
+  let sectionLevelAt: ((offset: number) => EnvLineLevel | undefined) | undefined;
   const out = text.replace(ENV_LINE_RE, (line, lead: string, key: string, name: string, value: string, tail: string, offset: number) => {
-    // Either `path:12:` on the line itself, or the last `=== path ===` section header above it.
-    const file = /^(.+?):\d+[:-]/.exec(lead)?.[1] ?? sectionFileAt(text, offset);
-    const level = mode === "whole" || (file && isSensitiveFilePath(file)) ? "whole" : mode === "config" || (file && isConfigFilePath(file)) ? "config" : undefined;
+    // whole 模式无需查文件；其余模式行内路径优先于 `=== path ===` 分段头。
+    let level: EnvLineLevel | undefined;
+    if (mode === "whole") {
+      level = "whole";
+    } else {
+      const inlineFile = /^(.+?):\d+[:-]/.exec(lead)?.[1];
+      if (inlineFile !== undefined) {
+        level = envLineLevel(mode, inlineFile);
+      } else {
+        if (!sectionLevelAt) sectionLevelAt = createEnvSectionScanner(text, mode);
+        level = sectionLevelAt(offset);
+      }
+    }
     if (!level || !looksLikeEnvSecretName(name)) return line;
     if (level === "config" && !isSecretAssignment(name, value)) return line;
-    if (refSpans.some(([s, e]) => offset < e && offset + line.length > s)) return line;
+    if (overlapsRef(offset, offset + line.length)) return line;
     if (value.length < MIN_SCRUBABLE_LENGTH || isPlaceholderValue(value) || looksLikeSecretReference(value) || hasExampleMarker(value)) return line;
     hits++;
     let token = GENERIC;
     const adoptedName = adopt?.({ value, kind: "kv", key: name });
     if (adoptedName !== undefined) {
       token = `{{sec:${adoptedName}}}`;
-      if (!adopted.includes(value)) adopted.push(value);
+      if (!adoptedSet.has(value)) {
+        adoptedSet.add(value);
+        adopted.push(value);
+      }
     }
     return `${lead}${key}${token}${tail}`;
   });
@@ -584,7 +682,13 @@ export function maskEnvLines(
 export function envLineMode(toolName: string, input: Record<string, unknown> | undefined): EnvLineMode | undefined {
   const classify = (p: string): EnvLineMode | undefined => (isSensitiveFilePath(p) ? "whole" : isConfigFilePath(p) ? "config" : undefined);
   const path = typeof input?.path === "string" ? input.path : "";
-  if (toolName === "read") return classify(path);
+  // 读写与编辑工具的输出（含 write 的 Hashline 自动预览、edit/replace 的锚点行）按目标
+  // 文件路径判定；凭据文件整行按键名脱敏，配置文件还要判断值。
+  if (
+    toolName === "read" || toolName === "write" || toolName === "edit" ||
+    toolName === "outline" || toolName === "replace" || toolName === "replace_match" ||
+    toolName === "insert" || toolName === "copy" || toolName === "move" || toolName === "undo_last_change"
+  ) return classify(path);
   if (toolName === "grep" || toolName === "grep_ff" || toolName === "multi_grep_ff") return classify(path) ?? "prefixed";
   if (toolName !== "bash") return undefined;
   const command = typeof input?.command === "string" ? input.command : "";
@@ -595,6 +699,23 @@ export function envLineMode(toolName: string, input: Record<string, unknown> | u
 
 export function scrubText(text: string, vault: SecretProvider, opts: ScrubOptions = {}): ScrubResult {
   if (!text) return { text, hits: 0 };
+  let cacheVersion: object | undefined;
+  let cacheKey: string | undefined;
+  let cacheBucket: Map<string, true> | undefined;
+  if (text.length >= CLEAN_CACHE_MIN_LENGTH) {
+    const version = vault.scrubCacheKey?.();
+    if (version) {
+      cacheVersion = version;
+      cacheKey = cleanCacheDigest(text, opts);
+      cacheBucket = cleanCache.get(version);
+      if (cacheBucket?.has(cacheKey)) {
+        // LRU：命中后移到队尾，容量淘汰只丢最久未用的条目。
+        cacheBucket.delete(cacheKey);
+        cacheBucket.set(cacheKey, true);
+        return { text, hits: 0 };
+      }
+    }
+  }
   let out = text;
   let hits = 0;
 
@@ -617,7 +738,12 @@ export function scrubText(text: string, vault: SecretProvider, opts: ScrubOption
       const env = maskEnvLines(shapes.text, opts.envLines, opts.adopt);
       shapes.text = env.text;
       shapes.hits += env.hits;
-      for (const value of env.adopted) if (!shapes.adopted.includes(value)) shapes.adopted.push(value);
+      const seenAdopted = new Set(shapes.adopted);
+      for (const value of env.adopted) {
+        if (seenAdopted.has(value)) continue;
+        seenAdopted.add(value);
+        shapes.adopted.push(value);
+      }
     }
     if (shapes.hits) {
       out = shapes.text;
@@ -631,6 +757,17 @@ export function scrubText(text: string, vault: SecretProvider, opts: ScrubOption
       const again = maskForms(out, collectForms(shapes.adopted, tokenFor));
       out = again.text;
       hits += again.hits;
+    }
+  }
+  if (hits === 0 && cacheVersion && cacheKey) {
+    if (!cacheBucket) {
+      cacheBucket = new Map();
+      cleanCache.set(cacheVersion, cacheBucket);
+    }
+    cacheBucket.set(cacheKey, true);
+    if (cacheBucket.size > CLEAN_CACHE_LIMIT) {
+      const oldest = cacheBucket.keys().next().value;
+      if (oldest !== undefined) cacheBucket.delete(oldest);
     }
   }
   return { text: out, hits };
@@ -737,60 +874,267 @@ function isBinaryPayload(parent: Record<string, unknown> | unknown[], key: strin
  * design forbids from failing open — the bytes handed to the provider. An
  * unbounded-depth walk turns that class of bug from "impossible" into "reachable".
  *
- * Shallow-copies each container so the caller's object graph is never mutated, and
- * preserves non-string leaves and key order exactly as the recursive version did.
+ * 写时复制：只在某条路径上的字符串真的被改写时才拷贝对应容器，没命中时返回原对象；
+ * 非字符串叶子与键顺序保持不变。
+ */
+type WalkContainer = Record<string, unknown> | unknown[];
+
+interface WalkFrame {
+  src: WalkContainer;
+  dst: WalkContainer;
+  cloned: boolean;
+  keys: string[] | null;
+  length: number;
+  i: number;
+  envLines: EnvLineMode | undefined;
+  parent: WalkFrame | null;
+  key: string | number | null;
+}
+
+function isWalkContainer(n: unknown): n is WalkContainer {
+  return !isOpaque(n) && (Array.isArray(n) || (n !== null && typeof n === "object"));
+}
+
+function cloneContainer(n: WalkContainer): WalkContainer {
+  return Array.isArray(n) ? n.slice() : { ...(n as Record<string, unknown>) };
+}
+
+function readWalkChild(n: WalkContainer, key: string | number): unknown {
+  return Array.isArray(n) ? n[key as number] : (n as Record<string, unknown>)[key as string];
+}
+
+function writeWalkChild(n: WalkContainer, key: string | number, value: unknown): void {
+  if (Array.isArray(n)) n[key as number] = value;
+  else (n as Record<string, unknown>)[key as string] = value;
+}
+
+/**
+ * 结构化结果里的文件行没有 `path:12:` 前缀，不能靠字符串自身判断是否来自 `.env`
+ * 或配置文件。按所在对象的 `path` 字段推导按键名脱敏的模式；推导不出时沿用父级/基础模式。
+ */
+function structuredEnvLines(
+  node: WalkContainer,
+  inherited: EnvLineMode | undefined,
+  pathAware: boolean,
+): EnvLineMode | undefined {
+  if (!pathAware || Array.isArray(node)) return inherited;
+  const path = (node as Record<string, unknown>).path;
+  if (typeof path !== "string" || !path) return inherited;
+  return envLineMode("read", { path }) ?? inherited;
+}
+
+/**
+ * One iterative deep-walk shared by scrubDeep and redactAllText.
+ *
+ * EXPLICIT STACK, NOT RECURSION, and that is load-bearing rather than stylistic. The
+ * recursive version died at ~5000 levels with `RangeError: Maximum call stack size
+ * exceeded` (measured, not theoretical — a model can emit a tool-call argument nested
+ * that deep). A throw inside a pi extension handler is NOT a crash: every one of
+ * `emitContext` and `emitBeforeProviderRequest` wraps each handler in try/catch,
+ * calls `emitError`, and returns the value it held BEFORE the failing handler ran. So
+ * the stack overflow was scrubbing being silently skipped on exactly the surface this
+ * design forbids from failing open — the bytes handed to the provider. An
+ * unbounded-depth walk turns that class of bug from "impossible" into "reachable".
+ *
+ * 写时复制：只有某个字符串真的被改写时才浅拷贝其所在容器及祖先容器；没有命中时直接返回
+ * 原对象引用，不再为整段长上下文分配一份等大的副本。非字符串叶子与键顺序保持不变。
  */
 function walkDeep<T>(
   value: T,
-  onString: (s: string) => string,
+  onString: (s: string, envLines: EnvLineMode | undefined) => string,
   onHit?: () => void,
   preserveKeys?: ReadonlySet<string>,
   onSkipBinary?: () => void,
+  pathAwareEnv = false,
+  initialEnvLines?: EnvLineMode,
 ): T {
-  const isContainer = (n: unknown): n is Record<string, unknown> | unknown[] =>
-    !isOpaque(n) && (Array.isArray(n) || (n !== null && typeof n === "object"));
-  const clone = (n: Record<string, unknown> | unknown[]): Record<string, unknown> | unknown[] =>
-    Array.isArray(n) ? n.slice() : { ...n };
-  const keysOf = (n: Record<string, unknown> | unknown[]): string[] =>
-    Array.isArray(n) ? n.map((_, i) => String(i)) : Object.keys(n);
-
-  if (!isContainer(value)) {
-    if (typeof value === "string") return onString(value) as T;
+  if (!isWalkContainer(value)) {
+    if (typeof value === "string") return onString(value, initialEnvLines) as T;
     return value;
   }
 
-  const out = clone(value);
-  const stack: { src: Record<string, unknown> | unknown[]; dst: Record<string, unknown> | unknown[]; keys: string[]; i: number }[] = [
-    { src: value, dst: out, keys: keysOf(value), i: 0 },
-  ];
+  const makeFrame = (
+    src: WalkContainer,
+    parent: WalkFrame | null,
+    key: string | number | null,
+    inherited: EnvLineMode | undefined,
+  ): WalkFrame => ({
+    src,
+    dst: src,
+    cloned: false,
+    keys: Array.isArray(src) ? null : Object.keys(src),
+    length: Array.isArray(src) ? src.length : 0,
+    i: 0,
+    envLines: structuredEnvLines(src, inherited, pathAwareEnv),
+    parent,
+    key,
+  });
+  const ensureClone = (frame: WalkFrame): void => {
+    if (frame.cloned) return;
+    frame.dst = cloneContainer(frame.src);
+    frame.cloned = true;
+  };
+
+  const root = makeFrame(value, null, null, initialEnvLines);
+  const stack: WalkFrame[] = [root];
   while (stack.length) {
     const frame = stack[stack.length - 1]!;
-    if (frame.i >= frame.keys.length) {
+    let key: string | number | undefined;
+    if (frame.keys === null) {
+      if (frame.i < frame.length) key = frame.i++;
+    } else if (frame.i < frame.keys.length) {
+      key = frame.keys[frame.i++]!;
+    }
+    if (key === undefined) {
       stack.pop();
+      if (frame.parent && frame.cloned) {
+        ensureClone(frame.parent);
+        writeWalkChild(frame.parent.dst, frame.key!, frame.dst);
+      }
       continue;
     }
-    const key = frame.keys[frame.i++]!;
-    if (preserveKeys?.has(key)) continue;
-    const child = (frame.src as Record<string, unknown>)[key];
+    if (preserveKeys?.has(String(key))) continue;
+    const child = readWalkChild(frame.src, key);
     if (typeof child === "string") {
       // A payload is not text. Rewriting one corrupts it (see isBinaryPayload), so it
       // is skipped entirely — both passes, fail-closed included — and counted, because
       // silence here would read as "pi-secret checked and found nothing".
-      if (isBinaryPayload(frame.src, key, child)) {
+      if (isBinaryPayload(frame.src, String(key), child)) {
         onSkipBinary?.();
         continue;
       }
-      (frame.dst as Record<string, unknown>)[key] = onString(child);
-    } else if (isContainer(child)) {
-      const copy = clone(child);
-      (frame.dst as Record<string, unknown>)[key] = copy;
-      stack.push({ src: child, dst: copy, keys: keysOf(child), i: 0 });
+      const next = onString(child, frame.envLines);
+      if (next !== child) {
+        ensureClone(frame);
+        writeWalkChild(frame.dst, key, next);
+      }
+    } else if (isWalkContainer(child)) {
+      stack.push(makeFrame(child, frame, key, frame.envLines));
     }
-    // Non-string, non-container leaves were already carried over by the shallow
-    // clone; nothing to visit.
+    // Non-string, non-container leaves are already carried over by the frame's source;
+    // nothing to visit.
   }
   onHit?.();
-  return out as T;
+  return root.cloned ? (root.dst as T) : value;
+}
+
+interface ScrubPassResult<T> {
+  value: T;
+  hits: number;
+  skippedBinary: number;
+}
+
+interface AdoptedValue {
+  value: string;
+  name: string;
+}
+
+const MAX_ADOPTION_ROUNDS = 4;
+
+function scrubProviderWithAdopted(vault: SecretProvider, adopted: AdoptedValue[]): SecretProvider {
+  const extras = adopted.filter((entry) => !vault.findByValue(entry.value));
+  if (extras.length === 0) return vault;
+  const version = {};
+  const names = new Map(extras.map((entry) => [entry.value, entry.name]));
+  return {
+    values: () => [...vault.values(), ...extras.map((entry) => entry.value)],
+    findByValue: (value) =>
+      vault.findByValue(value) ?? (names.has(value) ? { name: names.get(value)! } : undefined),
+    scrubCacheKey: () => version,
+  };
+}
+
+function scrubPass<T>(
+  value: T,
+  vault: SecretProvider,
+  opts: ScrubOptions | undefined,
+  pathAwareEnv: boolean,
+): ScrubPassResult<T> {
+  let hits = 0;
+  let skippedBinary = 0;
+  const baseOpts = opts ?? {};
+  const optionCache = new Map<EnvLineMode | undefined, ScrubOptions>();
+  const optionsFor = (envLines: EnvLineMode | undefined): ScrubOptions => {
+    if (envLines === baseOpts.envLines) return baseOpts;
+    const cached = optionCache.get(envLines);
+    if (cached) return cached;
+    const next: ScrubOptions = { ...baseOpts, envLines };
+    optionCache.set(envLines, next);
+    return next;
+  };
+  const scrubbed = walkDeep(
+    value,
+    (s, envLines) => {
+      const r = scrubText(s, vault, optionsFor(envLines));
+      hits += r.hits;
+      return r.text;
+    },
+    undefined,
+    baseOpts.preserveKeys,
+    () => {
+      skippedBinary++;
+    },
+    pathAwareEnv,
+    baseOpts.envLines,
+  );
+  return { value: scrubbed, hits, skippedBinary };
+}
+
+const preWrappedAdopters = new WeakSet<ShapeAdopter>();
+
+/**
+ * 采用新凭据后统一跑多轮：如果前面的字段先被处理，它里面可能藏着后面才发现的凭据的
+ * 编码形式（base64/hex/截断窗口），单趟扫描会按字段顺序漏检。只要本轮有新的采用值或
+ * 保管库版本变化，就用完整后的值集重扫同一批原始输入；用最终一轮的计数，避免二进制
+ * 跳过被重复统计。若多轮仍不稳定则抛错，交给上层的失败关闭兜底。
+ *
+ * 工具结果把 content/details/structuredContent 放进同一次 run 里，共用这里的采用状态与
+ * 提供者；已经包装过的 adopt 登记在 preWrappedAdopters，内层 scrubDeep 看到后只跑单趟，
+ * 不会重复嵌套开轮。
+ */
+export function scrubRounds<T>(
+  vault: SecretProvider,
+  opts: ScrubOptions | undefined,
+  run: (provider: SecretProvider, passOpts: ScrubOptions) => T,
+): T {
+  if (!opts || !opts.adopt || preWrappedAdopters.has(opts.adopt)) {
+    return run(vault, opts ?? {});
+  }
+  const adoptCallback = opts.adopt;
+  const adopted: AdoptedValue[] = [];
+  const seen = new Set<string>();
+  const adopt: ShapeAdopter = (hit) => {
+    const name = adoptCallback(hit);
+    if (name !== undefined && !seen.has(hit.value)) {
+      seen.add(hit.value);
+      adopted.push({ value: hit.value, name });
+    }
+    return name;
+  };
+  preWrappedAdopters.add(adopt);
+  const wrappedOpts: ScrubOptions = { ...opts, adopt };
+  let provider: SecretProvider = vault;
+  for (let round = 0; round < MAX_ADOPTION_ROUNDS; round++) {
+    const versionBefore = vault.scrubCacheKey?.();
+    const adoptedBefore = adopted.length;
+    const result = run(provider, wrappedOpts);
+    const versionChanged = vault.scrubCacheKey?.() !== versionBefore;
+    if (adopted.length === adoptedBefore && !versionChanged) return result;
+    provider = scrubProviderWithAdopted(vault, adopted);
+  }
+  throw new Error("pi-secret: secret adoption did not stabilize");
+}
+
+function scrubWithAdoption<T>(
+  value: T,
+  vault: SecretProvider,
+  opts: ScrubOptions | undefined,
+  pathAwareEnv: boolean,
+): ScrubPassResult<T> {
+  if (!opts || !opts.adopt || preWrappedAdopters.has(opts.adopt)) {
+    return scrubPass(value, vault, opts, pathAwareEnv);
+  }
+  return scrubRounds(vault, opts, (provider, passOpts) => scrubPass(value, provider, passOpts, pathAwareEnv));
 }
 
 export function scrubDeep<T>(
@@ -798,24 +1142,19 @@ export function scrubDeep<T>(
   vault: SecretProvider,
   opts?: ScrubOptions,
 ): { value: T; hits: number; skippedBinary: number } {
-  let hits = 0;
-  let skippedBinary = 0;
-  const scrubbed = walkDeep(
-    value,
-    (s) => {
-      const r = scrubText(s, vault, opts);
-      hits += r.hits;
-      return r.text;
-    },
-    () => {
-      /* hits accumulates in the closure above */
-    },
-    opts?.preserveKeys,
-    () => {
-      skippedBinary++;
-    },
-  );
-  return { value: scrubbed, hits, skippedBinary };
+  return scrubWithAdoption(value, vault, opts, false);
+}
+
+/**
+ * 与 scrubDeep 相同，但会按结构化结果对象上的 `path` 推导逐文件的按键名脱敏模式，
+ * 让 grep/read 结果里的行即使没有 `path:line:` 前缀也按所属文件（如 `.env`）处理。
+ */
+export function scrubStructuredContent<T>(
+  value: T,
+  vault: SecretProvider,
+  opts?: ScrubOptions,
+): { value: T; hits: number; skippedBinary: number } {
+  return scrubWithAdoption(value, vault, opts, true);
 }
 
 /**

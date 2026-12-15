@@ -64,12 +64,13 @@ export function createSecureBashToolDefinition(cwd: string, options: SecureBashO
       // skipping substitution would run `curl -H "Bearer {{sec:gh}}"` and report
       // success, and a literal placeholder read back as a working credential is the
       // false-confidence class this design treats as its worst failure.
-      if (!isEnabled() && /\{\{sec:[a-z][a-z0-9_-]{0,63}\}\}/.test(spawnCtx.command)) {
+      const vault = options.vault();
+      if (!isEnabled(vault.scope()) && /\{\{sec:[a-z][a-z0-9_-]{0,63}\}\}/.test(spawnCtx.command)) {
         throw new Error(
           "pi-secret is disabled for this session, so {{sec:…}} refs are not expanded. Run /sec on to re-enable them.",
         );
       }
-      const expansion = injectBashCommand(spawnCtx.command, options.vault());
+      const expansion = injectBashCommand(spawnCtx.command, vault);
       // A non-empty `block` means at least one ref was NOT substituted, so the
       // command would run with a literal `{{sec:…}}` in it. Throw rather than
       // spawn; pi surfaces `message` as the tool error the model reads, and the

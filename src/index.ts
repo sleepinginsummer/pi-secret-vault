@@ -1,10 +1,11 @@
 import { envLineMode } from "./scrub.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { activeVault, dropSessionVault, setActiveScopeKey, vaultForSession, type Vault } from "./vault.ts";
+import { dropSessionVault, sessionScope, vaultForSession, type Vault } from "./vault.ts";
 import {
   captureFromText,
   findGuesses,
   injectToolCall,
+  registerTransferGuard,
   scrubDeepFailClosed,
   scrubOutputSnapshot,
   recordReadOrigins,
@@ -20,8 +21,9 @@ import { bashRedirectWarning } from "./redirect.ts";
 import { createSecAutocompleteProvider } from "./autocomplete.ts";
 import { RECEIPT_TYPE, buildReceiptComponent, type Receipt, type ReceiptItem } from "./receipt.ts";
 import { fingerprint } from "./refs.ts";
-import { isEnabled, isDeclined, declineValue, resetDeclined } from "./state.ts";
+import { isEnabled, isDeclined, declineValue, resetSessionState, forgetSessionState } from "./state.ts";
 import { registerCommands } from "./commands.ts";
+import { registerSecretConsumers } from "./consumers.ts";
 import { withPiSecretPrompt } from "./prompt.ts";
 import { syncVault } from "./persist.ts";
 
@@ -33,31 +35,48 @@ export const VERSION = "0.5.0";
  * state is destroyed — while `/new`, `/fork` and `/resume` land on a different key
  * and therefore a different vault.
  */
-function sessionScope(ctx: ExtensionContext): string {
-  return ctx.sessionManager.getSessionFile() ?? `ephemeral:${ctx.sessionManager.getSessionId()}`;
-}
+// 会话作用域 helper 已移到 vault.ts（sessionScope），命令和工具共用同一实现。
 
 /**
- * Deliberately NOT `activeVault()`: the dispatcher and tools may be invoked before
- * any session_start has bound a scope, and activeVault() throws when none is. The
- * ctx always carries the session file, so this is total.
+ * 从 ctx 取会话 vault；不再使用全局 activeVault，避免同 cwd 多个会话互相覆盖活动会话。
+ * 同步问题按会话记录，每个会话各自提示一次。
  */
-let lastSyncProblem: string | undefined;
+const lastSyncProblems = new Map<string, string | undefined>();
 function vault(ctx: ExtensionContext): Vault {
-  const v = vaultForSession(sessionScope(ctx));
+  const scope = sessionScope(ctx);
+  const v = vaultForSession(scope);
   const problem = syncVault(v);
   // Told once per distinct problem: this runs in every hook.
-  if (problem && problem !== lastSyncProblem && ctx.hasUI) {
+  if (problem && problem !== lastSyncProblems.get(scope) && ctx.hasUI) {
     try {
       ctx.ui.notify(problem, "error");
     } catch {
       /* a notice is not worth failing the hook over */
     }
   }
-  lastSyncProblem = problem;
+  lastSyncProblems.set(scope, problem);
   return v;
 }
 
+/** 当前扩展上下文所属会话的开关状态。 */
+function enabledFor(ctx: ExtensionContext): boolean {
+  return isEnabled(sessionScope(ctx));
+}
+
+/** 极端兜底：会话身份缺失时绝不能抛给 SDK 后继续出站；由各钩子显式失败关闭。 */
+function hasSessionScope(ctx: ExtensionContext): boolean {
+  try {
+    sessionScope(ctx);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 工具 execute 的 ctx 来自当前会话；测试/旧宿主缺 sessionManager 时退回注册时的 ctx。 */
+function vaultFromToolCtx(fallback: ExtensionContext, ctx?: ExtensionContext): Vault {
+  return vault(ctx?.sessionManager ? ctx : fallback);
+}
 /**
  * The receipt is for auditability, not correctness: if it cannot be written the
  * capture is still valid, so a throwing appendEntry must never cost the user their
@@ -97,9 +116,7 @@ function fileReadsEnabled(pi: ExtensionAPI): boolean {
  * Tracks whether pi's provider-level payload hook actually ran. See the `turn_end`
  * handler for why this is measured rather than assumed.
  */
-let providerHookFired = false;
-let providerHookWarned = false;
-
+// provider hook 观测状态随扩展实例（每个会话一份）隔离，不放在模块级。
 function ownsBash(pi: ExtensionAPI): boolean {
   try {
     return bashIsOwnedByPiSecret(pi);
@@ -151,7 +168,8 @@ async function decideScope(
   ctx: ExtensionContext,
   confirmGuesses: boolean,
 ): Promise<{ scope: CaptureScope; leftAlone: number }> {
-  const pending = findGuesses(text).filter((c) => !isDeclined(c.value));
+  const scope = sessionScope(ctx);
+  const pending = findGuesses(text).filter((c) => !isDeclined(c.value, scope));
   if (!pending.length) return { scope: "all", leftAlone: 0 };
   // Flag off is the user opting OUT of the gate, which restores the old behaviour of
   // applying every guess. It is NOT the same as having no way to ask: see below.
@@ -163,7 +181,7 @@ async function decideScope(
   if (!ctx.hasUI) return { scope: "evidenced", leftAlone: pending.length };
   const approved = await ctx.ui.confirm("pi-secret: capture a possible secret?", guessSummary(pending));
   if (approved) return { scope: "all", leftAlone: 0 };
-  for (const g of pending) declineValue(g.value);
+  for (const g of pending) declineValue(g.value, scope);
   return { scope: "evidenced", leftAlone: pending.length };
 }
 
@@ -186,6 +204,11 @@ function announcingAdopter(v: Vault, ctx: ExtensionContext) {
 }
 
 export default function piSecret(pi: ExtensionAPI): void {
+  // 工厂只注册一次：Hashline copy/move 提交前通过同会话事件问答拿到只读检测回调。
+  registerTransferGuard(pi.events);
+  // 每个扩展实例（对应一个会话）各自的 provider hook 观测状态。
+  let providerHookFired = false;
+  let providerHookWarned = false;
   /**
    * DEFAULT TRUE, which inverts the original design.
    *
@@ -230,28 +253,31 @@ export default function piSecret(pi: ExtensionAPI): void {
   });
 
   pi.on("session_start", async (event, ctx) => {
+    const scope = sessionScope(ctx);
     // A reload rebuilds the extension but not the process, so these two must not be
     // sticky across sessions or the warning would never fire for a later session.
     providerHookFired = false;
     providerHookWarned = false;
-    if (event.reason !== "reload") resetDeclined(); // a decline is about one value in one session
-    setActiveScopeKey(sessionScope(ctx));
+    if (event.reason !== "reload") {
+      // 非 reload 是新会话边界：清掉该会话的拒绝记忆/开关并丢弃旧内存 vault，避免继承。
+      resetSessionState(scope);
+      dropSessionVault(scope);
+      lastSyncProblems.delete(scope);
+    }
     registerSecureBash(pi, ctx.cwd, { vault: () => vault(ctx) });
-    pi.registerTool(createSecListTool(() => vault(ctx)));
-    pi.registerTool(createSecRequestTool(() => vault(ctx)));
-    pi.registerTool(createSecRemarkTool(() => vault(ctx)));
+    pi.registerTool(createSecListTool((toolCtx) => vaultFromToolCtx(ctx, toolCtx)));
+    pi.registerTool(createSecRequestTool((toolCtx) => vaultFromToolCtx(ctx, toolCtx)));
+    pi.registerTool(createSecRemarkTool((toolCtx) => vaultFromToolCtx(ctx, toolCtx)));
     // spec §5's discovery surface: `{{sec:` completes from the vault. It lives on the UI
-    // context, not the ExtensionAPI, so it is registered here rather than at load. The
-    // provider itself handles being asked before a vault exists (activeVault throws, and
-    // the provider returns null) — an autocomplete popup that throws would take the
-    // editor's key handling down with it.
+    // context, not the ExtensionAPI, so it is registered here rather than at load.
     try {
       // WRAPPER, not replacement: pi calls the factory with the provider already
       // installed (its built-in command/file provider, or another extension's wrapper)
       // and uses the RESULT. Returning a standalone provider silently discards the
       // built-in completion chain — `/` commands, `@` files and Tab file completion all
       // answer null — so `current` must be threaded through.
-      ctx.ui.addAutocompleteProvider((current) => createSecAutocompleteProvider(activeVault, current));
+      // 补全读取本会话 ctx 对应的 vault，不再读取全局活动会话。
+      ctx.ui.addAutocompleteProvider((current) => createSecAutocompleteProvider(() => vault(ctx), current));
     } catch {
       // Headless (no UI context): there is no editor to complete in.
     }
@@ -276,9 +302,13 @@ export default function piSecret(pi: ExtensionAPI): void {
 
   pi.on("session_shutdown", async (event, ctx) => {
     const reason = (event as { reason?: string }).reason;
-    // reload keeps the vault (the module is re-evaluated but the registry is not);
-    // every other reason is a different session and must not inherit these values.
-    if (reason && reason !== "reload") dropSessionVault(sessionScope(ctx));
+    const scope = sessionScope(ctx);
+    // reload 保留该会话的 vault 与状态；其他原因只清理本会话，不能误清其他并发会话。
+    if (reason !== "reload") {
+      dropSessionVault(scope);
+      forgetSessionState(scope);
+      lastSyncProblems.delete(scope);
+    }
     if (ctx.hasUI) ctx.ui.setStatus("pi-secret", undefined);
   });
 
@@ -286,13 +316,14 @@ export default function piSecret(pi: ExtensionAPI): void {
    * The model's guide to pi-secret (src/prompt.ts, spec §12k). Only while on: with /sec off
    * nothing is substituted or masked, and a prompt describing refs would be false.
    */
-  pi.on("before_agent_start", async (event) => {
-    if (!isEnabled()) return undefined;
+  pi.on("before_agent_start", async (event, ctx) => {
+    if (!enabledFor(ctx)) return undefined;
     return { systemPrompt: withPiSecretPrompt(event.systemPrompt) };
   });
 
   pi.on("input", async (event, ctx) => {
-    if (!isEnabled() || event.source === "extension") return undefined;
+    if (!hasSessionScope(ctx)) return { action: "handled" as const };
+    if (!enabledFor(ctx) || event.source === "extension") return undefined;
     let confirmGuesses = true;
     try {
       confirmGuesses = pi.getFlag("sec-confirm-guess") !== false;
@@ -328,8 +359,26 @@ export default function piSecret(pi: ExtensionAPI): void {
     return { action: "transform" as const, text: out.text };
   });
 
+
+/** 通过 pi.events 同会话问答，取得 Hashline 的锚点目标解析器（不同 cwd/reload 的工厂不会互相覆盖）。 */
+function resolveHashlineProvider(pi: ExtensionAPI) {
+  const bus = pi.events;
+  if (!bus || typeof bus.emit !== "function") return undefined;
+  let provider: { resolvePaths(scope: string, anchors: readonly unknown[]): ReadonlyArray<{ path: string } | undefined | null> } | undefined;
+  bus.emit("pi-hashline-edit-pro:anchor-targets:v1", (candidate: unknown) => {
+    if (candidate && typeof candidate === "object" && typeof (candidate as { resolvePaths?: unknown }).resolvePaths === "function") {
+      provider = candidate as typeof provider;
+    }
+  });
+  return provider;
+}
+
   pi.on("tool_call", async (event, ctx) => {
-    if (event.toolName === "bash" && isEnabled()) {
+    if (!hasSessionScope(ctx)) {
+      return { block: true, reason: "pi-secret: session identity is missing, so this tool call was refused." };
+    }
+    const enabled = enabledFor(ctx);
+    if (event.toolName === "bash" && enabled) {
       // spec §9's notify-only row. The command still runs — blocking would break
       // `printf '%s' {{sec:x}} > ~/.netrc`, which is a real thing to want, and the file it
       // lands in is outside our protection anyway.
@@ -342,8 +391,12 @@ export default function piSecret(pi: ExtensionAPI): void {
       const warning = bashRedirectWarning(typeof rawCommand === "string" ? rawCommand : "");
       if (warning) ctx.ui.notify(warning.message, "warning");
     }
-    if (!isEnabled()) return undefined;
-    const out = injectToolCall(event.toolName, event.input as Record<string, unknown>, vault(ctx), { cwd: ctx.cwd });
+    if (!enabled) return undefined;
+    const out = injectToolCall(event.toolName, event.input as Record<string, unknown>, vault(ctx), {
+      cwd: ctx.cwd,
+      scope: sessionScope(ctx),
+      resolveHashline: () => resolveHashlineProvider(pi),
+    });
     // §12h: deliberate allows on doc/test targets tell the USER (names only, no
     // values) — same channel and same rule as the redirect warning above.
     // 提示级别由 injectToolCall 决定：文档/测试目标允许写引用是 info，参数里出现已存
@@ -354,11 +407,23 @@ export default function piSecret(pi: ExtensionAPI): void {
   });
 
   pi.on("tool_result", async (event, ctx) => {
+    if (!hasSessionScope(ctx)) {
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: "pi-secret: session identity is missing; the tool result was withheld for safety.",
+          },
+        ],
+        details: { error: "missing-session-identity" },
+        isError: true,
+      };
+    }
     const v = vault(ctx);
     const adopted: string[] = [];
     // Gated on the switch, unlike the scrub itself: `/sec off` empties the vault on purpose,
     // and adopting here would quietly refill it. Masking still happens, with the marker.
-    const enabled = isEnabled();
+    const enabled = enabledFor(ctx);
     const adopt = enabled ? vaultAdopter(v, (name) => adopted.push(name)) : undefined;
     const out = scrubToolResult(
       { toolName: event.toolName, content: event.content as unknown[], details: event.details, structuredContent: event.structuredContent, input: event.input as Record<string, unknown> },
@@ -367,7 +432,13 @@ export default function piSecret(pi: ExtensionAPI): void {
     );
     // pi writes an UNSCRUBBED snapshot when bash truncates, and hands the model a
     // path to read it from — rewrite or drop it before the result is persisted.
-    scrubOutputSnapshot(out.details ?? event.details, v, adopt, envLineMode(event.toolName, event.input as Record<string, unknown>));
+    await scrubOutputSnapshot(
+      out.details ?? event.details,
+      v,
+      adopt,
+      envLineMode(event.toolName, event.input as Record<string, unknown>),
+      enabled ? (name) => adopted.push(name) : undefined,
+    );
     // After the scrub, so a credential adopted from this read already has a vault entry.
     if (enabled) try {
       recordReadOrigins(
@@ -404,7 +475,8 @@ export default function piSecret(pi: ExtensionAPI): void {
   });
 
   pi.on("context", async (event, ctx) => {
-    if (!isEnabled()) return undefined;
+    if (!hasSessionScope(ctx)) return { messages: [] };
+    if (!enabledFor(ctx)) return undefined;
     // Adopts too: content that reached context without passing tool_result (`!` user bash,
     // a session from before pi-secret, `sec-file-reads` off) gets usable refs, not the marker.
     const v = vault(ctx);
@@ -433,7 +505,15 @@ export default function piSecret(pi: ExtensionAPI): void {
     // deliberate `/sec off` must not read as a provider defect — and that case is
     // suppressed separately in turn_end.
     providerHookFired = true;
-    if (!isEnabled()) return undefined;
+    if (!hasSessionScope(ctx)) {
+      try {
+        ctx.abort();
+      } catch {
+        /* abort is best-effort; the empty payload still fails closed */
+      }
+      return {} as never;
+    }
+    if (!enabledFor(ctx)) return undefined;
     // Last mile: the bytes actually leaving the machine. Note the layering, because it is
     // not uniform: `context` fires on EVERY provider request, while this hook only exists
     // where the provider's own api invokes onPayload (all of pi-ai 0.85.1's do; the faux
@@ -448,7 +528,7 @@ export default function piSecret(pi: ExtensionAPI): void {
   });
 
   pi.on("turn_end", async (_event, ctx) => {
-    if (providerHookFired || providerHookWarned || !isEnabled()) return;
+    if (providerHookFired || providerHookWarned || !enabledFor(ctx)) return;
     providerHookWarned = true;
     ctx.ui.notify(
       "pi-secret: this provider never invoked the payload hook, so the provider-level net is absent. " +
@@ -465,4 +545,5 @@ export default function piSecret(pi: ExtensionAPI): void {
 
 
   registerCommands(pi);
+  registerSecretConsumers(pi, vault, enabledFor);
 }

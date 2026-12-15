@@ -213,18 +213,51 @@ export class Vault {
   }
 }
 
-const REGISTRY = new Map<string, Vault>();
+const VAULT_REGISTRY_KEY = Symbol.for("pi-secret-vault.registry");
+function vaultRegistry(): Map<string, Vault> {
+  const holder = globalThis as Record<symbol, unknown>;
+  let registry = holder[VAULT_REGISTRY_KEY] as Map<string, Vault> | undefined;
+  if (!registry) {
+    registry = new Map<string, Vault>();
+    holder[VAULT_REGISTRY_KEY] = registry;
+  }
+  return registry;
+}
 let currentScope: string | undefined;
 
+/** 从扩展上下文取稳定的会话作用域键：会话文件优先，无文件时退回会话 id。 */
+export function sessionScope(ctx?: {
+  sessionManager?: {
+    getSessionFile?: () => string | undefined;
+    getSessionId?: () => string;
+  };
+}): string {
+  const sm = ctx?.sessionManager;
+  // 没有会话身份时必须显式失败，不能落到共享的 ephemeral:unknown 键共享状态。
+  if (!sm) {
+    throw new Error("pi-secret: session context has no sessionManager; refusing to share session state");
+  }
+  const file = typeof sm.getSessionFile === "function" ? sm.getSessionFile() : undefined;
+  if (typeof file === "string" && file.length > 0) return file;
+  const id = typeof sm.getSessionId === "function" ? sm.getSessionId() : undefined;
+  if (typeof id === "string" && id.length > 0) return `ephemeral:${id}`;
+  throw new Error("pi-secret: session context has neither a session file nor a session id; refusing to share session state");
+}
+
 export function vaultForSession(scopeKey: string): Vault {
-  let vault = REGISTRY.get(scopeKey);
+  if (typeof scopeKey !== "string" || scopeKey.length === 0) {
+    throw new Error("pi-secret: a non-empty session scope key is required");
+  }
+  const registry = vaultRegistry();
+  let vault = registry.get(scopeKey);
   if (!vault) {
     vault = new Vault(scopeKey);
-    REGISTRY.set(scopeKey, vault);
+    registry.set(scopeKey, vault);
   }
   return vault;
 }
 
+/** 兼容旧 API；生产路径不要再依赖全局“活动会话”。 */
 export function setActiveScopeKey(key: string | undefined): void {
   currentScope = key;
 }
@@ -235,34 +268,32 @@ export function activeScopeKey(): string | undefined {
 /**
  * The vault for whichever session is currently bound.
  *
- * Throws rather than falling back to a shared key: a fallback vault that is not the
- * current session's key is never passed to dropSessionVault by any teardown path, so
- * secrets captured while unscoped would survive every session end — the exact
- * opposite of this module's purpose. session_start binds the scope before any tool,
- * command or hook runs, so unscoped access is a programming error and is reported
- * as one. (ruling I3)
+ * 仅保留给旧调用方兼容；命令、补全、bash 与工具都应从自己的 ctx/vault 取会话。
  */
 export function activeVault(): Vault {
   if (currentScope === undefined) throw new Error("pi-secret: no session scope bound (activeVault called before session_start)");
   return vaultForSession(currentScope);
 }
 
-/**
- * Drop the ACTIVE scope's values. `/sec off` uses it: the switch is only honest if the
- * values really go away, and a vault left in memory is a capability still on the table.
- */
+/** 兼容旧 API；生产路径改用 dropSessionVault(vault.scope())。 */
 export function dropActiveVault(): void {
   if (currentScope !== undefined) dropSessionVault(currentScope);
 }
 
 /** Wipe before deleting so a later registry dump cannot resurrect it. */
 export function dropSessionVault(scopeKey: string): void {
-  REGISTRY.get(scopeKey)?.clear();
-  REGISTRY.delete(scopeKey);
+  const registry = vaultRegistry();
+  registry.get(scopeKey)?.clear();
+  registry.delete(scopeKey);
+}
+
+/** 只读查询：该 vault 是否仍是当前已登记的会话 vault（会话关闭/禁用后为 false）。 */
+export function isRegisteredSessionVault(vault: Vault): boolean {
+  return vaultRegistry().get(vault.scope()) === vault;
 }
 
 export function __vaultRegistryForTests(): Map<string, Vault> {
-  return REGISTRY;
+  return vaultRegistry();
 }
 
 export type { InternalEntry };

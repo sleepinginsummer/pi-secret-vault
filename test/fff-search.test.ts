@@ -57,10 +57,10 @@ describe("FFF 搜索结果", () => {
     expect(output.structuredContent).toBeUndefined();
     expect(JSON.stringify(output)).not.toContain(value);
   });
-
-  it("保留原 grep 的处理方式，搜索参数不展开凭据引用", () => {
+  it("grep 也保留经过检查的结构化结果，搜索参数不展开凭据引用", () => {
     const vault = new Vault("search");
-    expect(scrubToolResult(search("grep", "ordinary"), vault, opts).structuredContent).toBeUndefined();
+    const grepInput = search("grep", "ordinary");
+    expect(scrubToolResult(grepInput, vault, opts).structuredContent).toEqual(grepInput.structuredContent);
     for (const name of ["grep_ff", "find_ff", "multi_grep_ff"]) {
       const input = { pattern: ["{{", "sec:", "sample", "}}"].join("") };
       expect(injectToolCall(name, input, vault).blocked?.reason).toContain("path or pattern");

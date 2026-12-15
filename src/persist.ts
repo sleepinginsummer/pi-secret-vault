@@ -26,7 +26,8 @@ let seen = new WeakMap<Vault, string>();
  * Returns an error message rather than throwing: an unreadable vault must not stop the session.
  */
 export function syncVault(vault: Vault, target: SecretStore = getStore()): string | undefined {
-  if (!isEnabled()) return undefined;
+  // /sec off 只关闭当前会话；每个 vault 有自己的会话 scope 状态。
+  if (!isEnabled(vault.scope())) return undefined;
   try {
     const signature = target.signature();
     if (seen.get(vault) === signature) return undefined;

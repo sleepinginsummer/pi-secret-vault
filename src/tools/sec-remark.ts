@@ -1,4 +1,4 @@
-import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { applyRemark } from "../persist.ts";
 import { REMARK_GUIDE } from "../remark.ts";
@@ -9,7 +9,7 @@ import type { Vault } from "../vault.ts";
  * reach a value. A remark outlives the session, so every change is shown to the user with its old
  * and new text; that notice goes through ctx.ui.notify and never enters the transcript.
  */
-export function createSecRemarkTool(getVault: () => Vault): ToolDefinition {
+export function createSecRemarkTool(getVault: (ctx?: ExtensionContext) => Vault): ToolDefinition {
   return {
     name: "sec_remark",
     label: "sec_remark",
@@ -25,7 +25,7 @@ export function createSecRemarkTool(getVault: () => Vault): ToolDefinition {
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const name = String((params as { name?: unknown }).name ?? "").trim().replace(/^sec:/, "");
-      const result = applyRemark(getVault(), name, String((params as { remark?: unknown }).remark ?? ""));
+      const result = applyRemark(getVault(ctx), name, String((params as { remark?: unknown }).remark ?? ""));
       if (!result.ok) {
         return {
           content: [{ type: "text" as const, text: `sec_remark failed: ${result.reason}` }],

@@ -1,4 +1,4 @@
-import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { isValidName } from "../refs.ts";
 import { promptMaskedSecret } from "../masked-input.ts";
@@ -21,7 +21,7 @@ const MAX_SECRET_BYTES = 16 * 1024;
  * - 值拿到后直接存进 vault，之后只能通过 `{{sec:NAME}}` 在执行期展开。
  * - 取消 / 空输入 / 校验失败都返回明确原因，但不回显用户键入的内容。
  */
-export function createSecRequestTool(getVault: () => Vault): ToolDefinition {
+export function createSecRequestTool(getVault: (ctx?: ExtensionContext) => Vault): ToolDefinition {
   return {
     name: "sec_request",
     label: "sec_request",
@@ -57,7 +57,7 @@ export function createSecRequestTool(getVault: () => Vault): ToolDefinition {
         };
       }
 
-      const vault = getVault();
+      const vault = getVault(ctx);
       if (vault.has(name)) {
         return {
           content: [
