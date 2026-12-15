@@ -1,6 +1,7 @@
 import { readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve as resolvePath } from "node:path";
+import type { ToolResultEvent } from "@earendil-works/pi-coding-agent";
 import type { Vault } from "./vault.ts";
 import { bashRefIssues, expandBash, expandRefs, findRefs } from "./substitute.ts";
 import { envLineMode, redactAllText, scrubDeep, scrubText, type EnvLineMode, type ShapeAdopter, type ShapeHit } from "./scrub.ts";
@@ -8,7 +9,8 @@ import { applyCapture, findCandidates, suggestNames, type CapturedItem } from ".
 
 import { MIN_SCRUBABLE_LENGTH, RESERVED_NAME, isValidName } from "./refs.ts";
 
-const BLOCKED_IN_PATH = new Set(["read", "grep", "find", "ls"]);
+const FFF_SEARCH = new Set(["grep_ff", "multi_grep_ff", "find_ff"]);
+const BLOCKED_IN_PATH = new Set(["read", "grep", "find", "ls", ...FFF_SEARCH]);
 const PRESERVED_DETAIL_KEYS: ReadonlySet<string> = new Set(["fullOutputPath"]);
 const BLOCKED_IN_CONTENT = new Set(["write", "edit"]);
 
@@ -463,6 +465,7 @@ export function vaultAdopter(vault: Vault, onAdopt?: (name: string) => void): Sh
 export interface ScrubOutcome {
   content: unknown[];
   details?: unknown;
+  structuredContent?: ToolResultEvent["structuredContent"];
   hits: number;
   /**
    * Binary payloads left untouched (image/audio blocks, long base64 runs). Counted so
@@ -473,7 +476,7 @@ export interface ScrubOutcome {
 }
 
 export function scrubToolResult(
-  event: { toolName: string; content: unknown[]; details?: unknown; input?: Record<string, unknown> },
+  event: { toolName: string; content: unknown[]; details?: unknown; structuredContent?: ToolResultEvent["structuredContent"]; input?: Record<string, unknown> },
   vault: Vault,
   opts: { fileReads: boolean; adopt?: ShapeAdopter; strict?: boolean },
 ): ScrubOutcome {
@@ -490,11 +493,18 @@ export function scrubToolResult(
       event.details === undefined
         ? undefined
         : scrubDeep(event.details, vault, { ...shapeOpts, preserveKeys: PRESERVED_DETAIL_KEYS });
+    // Pi 会在替换 content 时丢弃未随之返回的结构化数据。分行可能缺少文件名等脱敏依据，
+    // 展示文本已被遮蔽时只返回安全文本，其余搜索结果对脚本字段再单独检查一次。
+    const structured = FFF_SEARCH.has(event.toolName) && event.structuredContent !== undefined
+      && !content.hits && !content.skippedBinary
+      ? scrubDeep(event.structuredContent, vault, shapeOpts)
+      : undefined;
     return {
       content: content.value as unknown[],
       details: details?.value,
-      hits: content.hits + (details?.hits ?? 0),
-      skippedBinary: content.skippedBinary + (details?.skippedBinary ?? 0),
+      structuredContent: structured?.skippedBinary ? undefined : structured?.value,
+      hits: content.hits + (details?.hits ?? 0) + (structured?.hits ?? 0),
+      skippedBinary: content.skippedBinary + (details?.skippedBinary ?? 0) + (structured?.skippedBinary ?? 0),
     };
   } catch {
     // Fail closed (§11): an unverified block must not reach the model or the log.

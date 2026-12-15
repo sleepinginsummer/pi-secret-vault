@@ -111,6 +111,7 @@ and that would put it back in the transcript.
   reveals everything), and reads nothing until you type a path. Your file is never written to.
 - **File reads are masked too.** `read`, `grep`, `find` and `ls` output has credential shapes masked
   by default (`--sec-file-reads=false` to opt out).
+- `grep_ff`、`multi_grep_ff` 和 `find_ff` 的结构化结果也经过凭据检查。展示文本命中遮蔽规则时，脚本只收到遮蔽后的文本，避免从分行或路径取回原值。搜索工具的路径和模式不展开凭据引用。
 - **Session-scoped.** Values live in memory, keyed to one session file. They survive `/reload` and
   are gone on `/new`, `/fork`, `/resume` and exit. `/sec off` clears them immediately, and asks first.
 - **Autocomplete.** Typing the ref prefix in the editor completes from the vault — names only, never

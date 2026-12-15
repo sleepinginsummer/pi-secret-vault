@@ -361,7 +361,7 @@ export default function piSecret(pi: ExtensionAPI): void {
     const enabled = isEnabled();
     const adopt = enabled ? vaultAdopter(v, (name) => adopted.push(name)) : undefined;
     const out = scrubToolResult(
-      { toolName: event.toolName, content: event.content as unknown[], details: event.details, input: event.input as Record<string, unknown> },
+      { toolName: event.toolName, content: event.content as unknown[], details: event.details, structuredContent: event.structuredContent, input: event.input as Record<string, unknown> },
       v,
       { fileReads: fileReadsEnabled(pi), adopt, strict: strictEnabled(pi) },
     );
@@ -400,7 +400,7 @@ export default function piSecret(pi: ExtensionAPI): void {
     // Returned unconditionally, including when hits === 0: this hook is the primary
     // guarantee (it runs before the result message is built and persisted), so the
     // caller must never be left deciding what to do with unsanitised text.
-    return { content: out.content as never, details: out.details as never, isError: event.isError };
+    return { content: out.content as never, details: out.details as never, structuredContent: out.structuredContent, isError: event.isError };
   });
 
   pi.on("context", async (event, ctx) => {

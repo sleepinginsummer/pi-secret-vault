@@ -585,7 +585,7 @@ export function envLineMode(toolName: string, input: Record<string, unknown> | u
   const classify = (p: string): EnvLineMode | undefined => (isSensitiveFilePath(p) ? "whole" : isConfigFilePath(p) ? "config" : undefined);
   const path = typeof input?.path === "string" ? input.path : "";
   if (toolName === "read") return classify(path);
-  if (toolName === "grep") return classify(path) ?? "prefixed";
+  if (toolName === "grep" || toolName === "grep_ff" || toolName === "multi_grep_ff") return classify(path) ?? "prefixed";
   if (toolName !== "bash") return undefined;
   const command = typeof input?.command === "string" ? input.command : "";
   if (/(?:^|[;&|]\s*)(?:printenv|env|export -p|set)\s*(?:$|[;&|])/m.test(command)) return "whole";
